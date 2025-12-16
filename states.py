@@ -25,3 +25,10 @@ class ModBalance(StatesGroup):
 class ModContacts(StatesGroup):
     tg_id = State()
     contacts = State()
+    
+class ModDeleteUser(StatesGroup):
+    tg_id = State()
+    confirm = State()
+
+class LeaveReview(StatesGroup):
+    comment = State()
