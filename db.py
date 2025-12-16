@@ -44,7 +44,20 @@ async def init_db():
             created_at TEXT NOT NULL,
             FOREIGN KEY(user_id) REFERENCES users(id)
         );
+        
+        CREATE TABLE IF NOT EXISTS reviews(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_user_id INTEGER NOT NULL,
+            to_user_id INTEGER NOT NULL,
+            is_positive INTEGER NOT NULL, -- 1/0
+            comment TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(from_user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY(to_user_id) REFERENCES users(id) ON DELETE CASCADE,
+            UNIQUE(from_user_id, to_user_id)
+        );
         """)
+        
         await db.commit()
 
 async def now():
@@ -183,3 +196,62 @@ async def redeem_promo(tg_id: int, code: str):
             )
         await db.commit()
         return True, amount
+    
+async def delete_user(tg_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("DELETE FROM users WHERE tg_id=?", (tg_id,))
+        await db.commit()
+
+async def add_review(from_tg_id: int, to_tg_id: int, is_positive: bool, comment: str = None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM users WHERE tg_id=?", (from_tg_id,))
+        res_from = await cur.fetchone()
+        cur = await db.execute("SELECT id FROM users WHERE tg_id=?", (to_tg_id,))
+        res_to = await cur.fetchone()
+        
+        if not res_from or not res_to:
+            return False, "Пользователь не найден"
+        
+        u_id_from, u_id_to = res_from[0], res_to[0]
+        
+        if u_id_from == u_id_to:
+            return False, "Нельзя оставить отзыв себе"
+
+        try:
+            await db.execute(
+                "INSERT INTO reviews(from_user_id, to_user_id, is_positive, comment, created_at) VALUES(?,?,?,?,?)",
+                (u_id_from, u_id_to, 1 if is_positive else 0, comment, await now())
+            )
+            await db.commit()
+            return True, "Отзыв добавлен"
+        except aiosqlite.IntegrityError:
+            return False, "Вы уже оставляли отзыв этому пользователю"
+
+async def get_user_rating(tg_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM users WHERE tg_id=?", (tg_id,))
+        user = await cur.fetchone()
+        if not user:
+            return 0, 0
+        
+        user_id = user[0]
+        
+        cur_likes = await db.execute("SELECT COUNT(*) FROM reviews WHERE to_user_id=? AND is_positive=1", (user_id,))
+        likes = (await cur_likes.fetchone())[0]
+        
+        cur_dislikes = await db.execute("SELECT COUNT(*) FROM reviews WHERE to_user_id=? AND is_positive=0", (user_id,))
+        dislikes = (await cur_dislikes.fetchone())[0]
+        
+        return likes, dislikes
+
+async def get_reviews_list(target_tg_id: int, limit=10):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT r.is_positive, r.comment, r.created_at 
+            FROM reviews r
+            JOIN users u ON u.id = r.to_user_id
+            WHERE u.tg_id = ?
+            ORDER BY r.id DESC LIMIT ?
+        """, (target_tg_id, limit))
+        return await cur.fetchall()

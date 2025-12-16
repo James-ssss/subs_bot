@@ -6,9 +6,9 @@ from aiogram.fsm.context import FSMContext
 
 import db
 from config import BOT_TOKEN, MODERATOR_IDS, AD_PRICE
-from keyboards import user_menu, moderator_menu, ad_moderation_kb, back_kb
+from keyboards import user_menu, moderator_menu, ad_moderation_kb, back_kb, confirm_delete_kb, reviews_menu_kb, ad_public_kb
 from states import Profile, AdCreate, Promo, Reject, ModBalance
-from states import ModContacts  # не забудь импорт
+from states import ModContacts, ModDeleteUser, LeaveReview  # не забудь импорт
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
@@ -43,8 +43,6 @@ async def start(message: Message):
         reply_markup=kb
     )
 
-
-
 @dp.message(F.text == "Личный кабинет")
 async def cabinet(message: Message, state: FSMContext):
     user = await db.get_user_by_tg(message.from_user.id)
@@ -73,62 +71,28 @@ async def cabinet(message: Message, state: FSMContext):
     )
     await state.set_state(Profile.contacts)
 
-
 @dp.message(Profile.contacts)
 async def save_contacts(message: Message, state: FSMContext):
-    # если нажали назад
     text = (message.text or "").strip()
+
     if text == "⬅️ Назад":
         await state.clear()
         await message.answer("Вы вернулись в меню.", reply_markup=user_menu())
         return
 
-    # блокируем кнопки меню
-    if text in {"Объявление", "Пополнить баланс", "Личный кабинет"}:
-        await message.answer("Введите контакты текстом или нажмите «Назад».")
-        return
-
-    # если контакты уже были сохранены — не перезаписываем
-    user = await db.get_user_by_tg(message.from_user.id)
-    existing = user[3] if user else None
-    if existing and existing.strip():
-        await state.clear()
-        await message.answer(
-            "Контакты уже сохранены и не могут быть изменены. Только через модератора.",
-            reply_markup=user_menu()
-        )
+    if text in {"Объявление", "Пополнить баланс", "Личный кабинет", "Модерация"}:
+        await message.answer("Пожалуйста, введите контакты текстом (например: @username или номер) или нажмите «Назад».")
         return
 
     if len(text) < 3:
-        await message.answer("Контакты слишком короткие.")
+        await message.answer("Контакты слишком короткие. Попробуйте еще раз.")
         return
 
+    await db.create_user_if_needed(message.from_user.id)
     await db.update_contacts(message.from_user.id, text)
+    
     await state.clear()
-    await message.answer("Контакты сохранены ✅", reply_markup=user_menu())
-
-
-
-@dp.message(Profile.contacts)
-async def save_contacts(message: Message, state: FSMContext):
-    text = (message.text or "").strip()
-
-    # защита от кнопок меню
-    if text in {"Объявление", "Пополнить баланс", "Личный кабинет"}:
-        await message.answer("Пожалуйста, введите контакты текстом или нажмите «Назад».")
-        return
-
-    if len(text) < 3:
-        await message.answer("Контакты слишком короткие.")
-        return
-
-    await db.update_contacts(message.from_user.id, text)
-    await state.clear()
-
-    await message.answer(
-        "Контакты сохранены ✅",
-        reply_markup=user_menu()
-    )
+    await message.answer(f"Контакты сохранены: {text} ✅", reply_markup=user_menu())
 
 @dp.message(F.text == "Изменить контакты пользователя")
 async def mod_contacts_start(message: Message, state: FSMContext):
@@ -160,7 +124,7 @@ async def mod_contacts_set(message: Message, state: FSMContext):
     target_tg = data.get("target_tg")
     contacts = (message.text or "").strip()
     if len(contacts) < 3:
-        await message.answer("Слишком коротко. Введи контакты нормально.")
+        await message.answer("Слишком коротко. Введите контакты нормально.")
         return
 
     await db.update_contacts(target_tg, contacts)
@@ -274,16 +238,20 @@ async def approve_ad(cb: CallbackQuery):
     # получаем контакты автора
     bal, contacts = await get_balance_and_contacts(author_tg)
     contacts_line = contacts or "не указаны"
+    
+    likes, dislikes = await db.get_user_rating(author_tg)
+    rating_str = f"Рейтинг: 👍 {likes} | 👎 {dislikes}"
 
     await db.set_ad_status(ad_id, "approved")
 
-    public_text = f"📌 Новое объявление:\n\n{text}\n\n📞 Контакты: {contacts_line}"
+    public_text = f"📌 Новое объявление:\n\n{text}\n\n📞 Контакты: {contacts_line}\n"f"{rating_str}"
 
     subs = await db.subscribed_users()
+    kb = ad_public_kb(author_tg)
     delivered = 0
     for uid in subs:
         try:
-            await bot.send_message(uid, public_text)
+            await bot.send_message(uid, public_text, reply_markup=kb)
             delivered += 1
         except:
             pass
@@ -375,6 +343,132 @@ async def mod_balance_amount(message: Message, state: FSMContext):
     await db.create_user_if_needed(target_tg)
     await db.add_balance(target_tg, amount, tx_type="admin_topup", meta=f"by={message.from_user.id}")
     await message.answer(f"Готово ✅ Начислено пользователю {target_tg}: {amount}")
+
+@dp.message(F.text == "Удалить пользователя")
+async def delete_user_start(message: Message, state: FSMContext):
+    await ensure_roles(message.from_user.id)
+    if not is_moderator(message.from_user.id):
+        return
+    
+    await message.answer("Введи TG ID пользователя для удаления (число):", reply_markup=back_kb())
+    await state.set_state(ModDeleteUser.tg_id)
+
+@dp.message(ModDeleteUser.tg_id)
+async def delete_user_ask_confirm(message: Message, state: FSMContext):
+    if message.text == "⬅️ Назад":
+        await state.clear()
+        await message.answer("Отмена", reply_markup=moderator_menu())
+        return
+
+    try:
+        tg_id = int(message.text.strip())
+    except:
+        await message.answer("Нужно число.")
+        return
+
+    user = await db.get_user_by_tg(tg_id)
+    if not user:
+        await message.answer("Пользователь не найден в базе.")
+        return
+
+    await state.update_data(del_tg_id=tg_id)
+    await message.answer(
+        f"Вы уверены, что хотите удалить пользователя {tg_id}?\n"
+        "Будут удалены его баланс, объявления и отзывы.",
+        reply_markup=confirm_delete_kb()
+    )
+    await state.set_state(ModDeleteUser.confirm)
+
+@dp.message(ModDeleteUser.confirm)
+async def delete_user_confirm(message: Message, state: FSMContext):
+    if message.text == "Да, удалить":
+        data = await state.get_data()
+        target_id = data.get("del_tg_id")
+        await db.delete_user(target_id)
+        await message.answer(f"Пользователь {target_id} удален.", reply_markup=moderator_menu())
+    else:
+        await message.answer("Удаление отменено.", reply_markup=moderator_menu())
+    
+    await state.clear()
+    
+@dp.callback_query(F.data.startswith("reviews:view:"))
+async def view_reviews(cb: CallbackQuery):
+    target_tg = int(cb.data.split(":")[-1])
+    
+    likes, dislikes = await db.get_user_rating(target_tg)
+    reviews = await db.get_reviews_list(target_tg)
+    
+    text_head = f"📊 Рейтинг пользователя {target_tg}:\n👍 {likes}  |  👎 {dislikes}\n\nПоследние отзывы:\n"
+    
+    if not reviews:
+        text_body = "Отзывов пока нет."
+    else:
+        lines = []
+        for is_pos, comm, date in reviews:
+            icon = "👍" if is_pos else "👎"
+            c_text = f": {comm}" if comm else ""
+            lines.append(f"{icon} {date[:10]}{c_text}")
+        text_body = "\n".join(lines)
+        
+    await cb.message.answer(
+        text_head + text_body,
+        reply_markup=reviews_menu_kb(target_tg)
+    )
+    await cb.answer()
+
+@dp.callback_query(F.data == "delete_msg")
+async def delete_msg_handler(cb: CallbackQuery):
+    await cb.message.delete()
+
+@dp.callback_query(F.data.startswith("reviews:add:"))
+async def add_review_start(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    is_pos = bool(int(parts[2]))
+    target_tg = int(parts[3])
+
+    if cb.from_user.id == target_tg:
+        await cb.answer("Нельзя оценивать самого себя!", show_alert=True)
+        return
+
+    await state.update_data(review_target=target_tg, review_pos=is_pos)
+    
+    type_text = "положительный" if is_pos else "отрицательный"
+    await cb.message.answer(
+        f"Напишите комментарий к {type_text} отзыву (одним сообщением):",
+        reply_markup=back_kb() # Чтобы можно было отменить
+    )
+    await state.set_state(LeaveReview.comment)
+    await cb.answer()
+
+@dp.message(LeaveReview.comment)
+async def add_review_finish(message: Message, state: FSMContext):
+    if message.text == "⬅️ Назад":
+        await state.clear()
+        await message.answer("Отмена создания отзыва.", reply_markup=user_menu())
+        return
+
+    data = await state.get_data()
+    target_tg = data.get("review_target")
+    is_pos = data.get("review_pos")
+    comment = (message.text or "").strip()
+    
+    if len(comment) > 200:
+        await message.answer("Комментарий слишком длинный (макс 200 симв). Сократите.")
+        return
+
+    success, res_msg = await db.add_review(message.from_user.id, target_tg, is_pos, comment)
+    
+    await state.clear()
+    
+    if success:
+        await message.answer(f"Отзыв записан! {res_msg}", reply_markup=user_menu())
+        try:
+            icon = "👍" if is_pos else "👎"
+            await bot.send_message(target_tg, f"Вам оставили новый отзыв: {icon}\n\"{comment}\"")
+        except:
+            pass
+    else:
+        await message.answer(f"Ошибка: {res_msg}", reply_markup=user_menu())
 
 async def main():
     await db.init_db()
